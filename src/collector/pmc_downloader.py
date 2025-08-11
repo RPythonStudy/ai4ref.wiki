@@ -3,13 +3,22 @@ import aiohttp
 import aiofiles
 import os
 from pathlib import Path
+from dotenv import load_dotenv
 from common.logger import log_info, log_error, log_debug
 from common.database import get_db_connection
 
+# 프로젝트 루트 기준으로 .env 로드
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+load_dotenv(dotenv_path=PROJECT_ROOT / ".env")
+
+
 class PMCDownloader:
-    def __init__(self, download_dir="data/pdf", batch_size=20, max_concurrent=10):
-        self.download_dir = Path(download_dir)
+    def __init__(self, download_dir=None, batch_size=20, max_concurrent=10):
+        # .env의 AI4REF_PDF_DIR 환경변수를 우선 사용
+        default_dir = os.getenv("AI4REF_PDF_DIR", "data/pdf")
+        self.download_dir = Path(download_dir or default_dir)
         self.download_dir.mkdir(parents=True, exist_ok=True)
+
         self.batch_size = batch_size
         self.semaphore = asyncio.Semaphore(max_concurrent)
         
@@ -45,10 +54,8 @@ class PMCDownloader:
 
         async with self.semaphore:
             try:
-                # PMC ID 정리 (PMC 접두사 제거)
                 clean_pmcid = pmcid.replace('PMC', '')
 
-                # URL 패턴별로 시도
                 for pattern in self.url_patterns:
                     pdf_url = pattern.format(pmcid=f"PMC{clean_pmcid}")
                     log_debug(f"PDF 다운로드 시도: {pmid} -> {pdf_url}")
@@ -58,7 +65,6 @@ class PMCDownloader:
                             if response.status == 200:
                                 content_type = response.headers.get('content-type', '')
                                 if 'pdf' in content_type.lower():
-                                    # PDF 다운로드
                                     success = await self._download_pdf_content(response, pmid)
                                     if success:
                                         await self._update_database(pmid, pmcid, str(response.url))
@@ -90,36 +96,12 @@ class PMCDownloader:
                 async for chunk in response.content.iter_chunked(8192):
                     await f.write(chunk)
             
-            # 파일 크기 확인 (최소 1KB)
             if filepath.stat().st_size > 1024:
                 return True
             else:
-                filepath.unlink()  # 잘못된 파일 삭제
+                filepath.unlink()
                 return False
                 
-        except Exception as e:
-            log_debug(f"파일 다운로드 실패 {pmid}: {e}")
-            return False
-            
-    async def _download_pdf_file(self, session, pdf_url, pmid):
-        """실제 PDF 파일 다운로드"""
-        try:
-            filename = f"{pmid}_pmc.pdf"
-            filepath = self.download_dir / filename
-            
-            async with session.get(pdf_url) as response:
-                if response.status == 200:
-                    async with aiofiles.open(filepath, 'wb') as f:
-                        async for chunk in response.content.iter_chunked(8192):
-                            await f.write(chunk)
-                    
-                    # 파일 크기 확인 (최소 1KB)
-                    if filepath.stat().st_size > 1024:
-                        return True
-                    else:
-                        filepath.unlink()  # 잘못된 파일 삭제
-                        return False
-                        
         except Exception as e:
             log_debug(f"파일 다운로드 실패 {pmid}: {e}")
             return False
@@ -133,20 +115,17 @@ class PMCDownloader:
             conn = get_db_connection()
             cur = conn.cursor()
 
-            # DB 업데이트 전 디버깅 로그
             log_debug(f"DB 업데이트 직전 값: pmid={pmid}, pmcid={pmcid}, pdf_url(원본)={pdf_url}, pdf_path(로컬)={local_path}")
-            log_debug(f"쿼리: UPDATE papers SET pdf_path = {local_path}, pdf_source = 'PMC', updated_at = NOW() WHERE pmid = {pmid}")
             cur.execute("""
-                    UPDATE papers 
-                    SET pdf_path = %s, pdf_source = 'PMC', updated_at = NOW()
-                    WHERE pmid = %s
-                """, (local_path, pmid))
+                UPDATE papers 
+                SET pdf_path = %s, pdf_source = 'PMC', updated_at = NOW()
+                WHERE pmid = %s
+            """, (local_path, pmid))
 
             conn.commit()
             cur.close()
             conn.close()
 
-            # DB 업데이트 후 실제 값 확인
             conn = get_db_connection()
             cur = conn.cursor()
             cur.execute("SELECT pdf_url, pdf_path, pdf_source FROM papers WHERE pmid = %s OR pmcid = %s", (pmid, pmcid))
@@ -167,7 +146,6 @@ class PMCDownloader:
             
         log_info(f"PMC 배치 다운로드 시작: {len(papers)}개")
         
-        # HTTP 세션 설정
         timeout = aiohttp.ClientTimeout(total=30)
         connector = aiohttp.TCPConnector(limit=50, limit_per_host=10)
         headers = {
@@ -175,13 +153,9 @@ class PMCDownloader:
         }
         
         async with aiohttp.ClientSession(timeout=timeout, connector=connector, headers=headers) as session:
-            # 논문별 다운로드 태스크 생성
             tasks = [self.download_single_pdf(session, paper) for paper in papers]
-            
-            # 모든 태스크 실행
             results = await asyncio.gather(*tasks, return_exceptions=True)
             
-        # 결과 분석
         success_count = sum(1 for r in results if isinstance(r, dict) and r.get('status') == 'success')
         failed_count = len(results) - success_count
         
@@ -198,7 +172,6 @@ class PMCDownloader:
             log_info("다운로드할 PMC 논문이 없습니다")
             return
             
-        # 배치 단위로 처리
         all_results = []
         for i in range(0, len(papers), self.batch_size):
             batch = papers[i:i + self.batch_size]
@@ -210,11 +183,9 @@ class PMCDownloader:
             batch_results = await self.download_batch(batch)
             all_results.extend(batch_results)
             
-            # 배치 간 딜레이 (API 에티켓)
             if i + self.batch_size < len(papers):
                 await asyncio.sleep(2)
                 
-        # 전체 결과 요약
         total_success = sum(1 for r in all_results if isinstance(r, dict) and r.get('status') == 'success')
         success_rate = total_success / len(papers) * 100 if papers else 0
         
@@ -228,7 +199,6 @@ def show_download_status():
     conn = get_db_connection()
     cur = conn.cursor()
     
-    # 전체 현황
     cur.execute("SELECT COUNT(*) FROM papers")
     total = cur.fetchone()[0]
     
@@ -261,6 +231,7 @@ if __name__ == "__main__":
     parser.add_argument('--status', action='store_true', help='다운로드 현황 조회')
     parser.add_argument('--batch-size', type=int, default=20, help='배치 크기')
     parser.add_argument('--max-concurrent', type=int, default=10, help='최대 동시 다운로드')
+    parser.add_argument('--dir', type=str, help='PDF 저장 디렉토리 (없으면 .env 설정 사용)')
     
     args = parser.parse_args()
     
@@ -268,9 +239,8 @@ if __name__ == "__main__":
         show_download_status()
     else:
         downloader = PMCDownloader(
+            download_dir=args.dir,
             batch_size=args.batch_size,
             max_concurrent=args.max_concurrent
         )
-        
-        # 비동기 실행
         asyncio.run(downloader.download_all())
