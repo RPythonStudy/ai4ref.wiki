@@ -1,3 +1,5 @@
+> 이 프로젝트와 관련된 Zotero 설정을 안내합니다.
+
 # Zotero Web API Key 발급 및 `.env` 설정 가이드
 
 Zotero Web API를 활용하여 논문 서지정보를 자동으로 저장하려면, **개인 API Key**가 필요합니다. 이 문서는 Zotero API Key 발급 과정과 `.env` 파일에 설정하는 방법을 안내합니다.
